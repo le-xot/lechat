@@ -1,0 +1,52 @@
+name: warm-release-cache
+
+# Release runs are triggered by tags, and a cache written by one tag is not
+# visible to any other tag. Caches written on the default branch are visible to
+# every ref, so this job builds the release profile on master and leaves the
+# artifacts for `release.yml` to restore.
+#
+# It runs on every code push, not only on manifest changes: a cache from the
+# previous master commit is enough. Dependencies keep identical fingerprints,
+# so cargo reuses them and rebuilds only the root crate — which removes the
+# race with `chore: release vX.Y.Z` being tagged seconds after it lands.
+# Pushes that only touch manifests are covered too, since they are code pushes.
+on:
+  push:
+    branches: [master]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - LICENSE
+      - .gitignore
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  warm:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+          - os: windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      # `shared-key` must match release.yml: the matrix OS is part of it, and
+      # the runner OS/arch is appended by the action itself.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.os }}
+          cache-on-failure: true
+      - name: Install lld (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y lld
+      # Identical to the release build: a different profile, RUSTFLAGS or
+      # toolchain would invalidate the restored artifacts and rebuild everything.
+      - name: Build
+        run: cargo build --release --locked
+        env:
+          RUSTFLAGS: ${{ runner.os == 'Linux' && '-C link-arg=-fuse-ld=lld' || '' }}

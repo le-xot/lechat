@@ -25,6 +25,10 @@ jobs:
         with:
           shared-key: release-${{ matrix.os }}
           cache-on-failure: true
+          # A tag's cache is invisible to every other tag, so saving one here
+          # only costs the upload. The default-branch cache comes from
+          # warm-release-cache.yml, which this job restores.
+          save-if: false
       - name: Install lld (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y lld
