@@ -51,10 +51,18 @@ pub fn is_webp(bytes: &[u8]) -> bool {
 #[derive(Clone)]
 struct AnimatedWebp {
     frames: Vec<Arc<ColorImage>>,
+    /// Texel size as stored in the file, before decoding to the painted size.
+    source: [usize; 2],
 }
 
 impl AnimatedWebp {
-    fn decode(bytes: &[u8]) -> Result<Self, String> {
+    /// Decodes the animation at the size it is about to be painted at.
+    ///
+    /// The source emote is usually larger than the row it ends up in (7TV ships
+    /// 112 px art for a ~25–50 px cell), and holding 120 full-size RGBA frames
+    /// costs megabytes per emote. `hint` is in physical pixels, so it already
+    /// accounts for HiDPI scaling.
+    fn decode(bytes: &[u8], hint: SizeHint) -> Result<Self, String> {
         let mut decoder = WebPDecoder::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
         let (width, height) = decoder.dimensions();
         let (width, height) = (width as usize, height as usize);
@@ -64,6 +72,7 @@ impl AnimatedWebp {
         let mut buffer = vec![0u8; buffer_len];
         let mut frames = Vec::new();
 
+        let target = target_size(hint, [width, height]);
         let animated = decoder.is_animated();
         let count = if animated {
             decoder.num_frames().clamp(1, MAX_FRAMES)
@@ -79,15 +88,34 @@ impl AnimatedWebp {
                     .read_image(&mut buffer)
                     .map_err(|e| e.to_string())?;
             }
-            frames.push(Arc::new(to_color_image(&buffer, width, height)?));
+            let frame = to_color_image(&buffer, width, height)?;
+            frames.push(Arc::new(match target {
+                Some((target_width, target_height)) => {
+                    downscale(&frame, target_width, target_height)
+                }
+                None => frame,
+            }));
         }
 
-        Ok(Self { frames })
+        Ok(Self {
+            frames,
+            source: [width, height],
+        })
     }
 
     fn size(&self) -> egui::Vec2 {
         let [width, height] = self.frames[0].size;
         egui::vec2(width as f32, height as f32)
+    }
+
+    /// Height of the decoded frames, in texels.
+    fn height(&self) -> usize {
+        self.frames[0].size[1]
+    }
+
+    /// Original texel size of the file.
+    fn source(&self) -> [usize; 2] {
+        self.source
     }
 
     fn byte_len(&self) -> usize {
@@ -96,6 +124,93 @@ impl AnimatedWebp {
             .map(|frame| frame.pixels.len() * std::mem::size_of::<egui::Color32>())
             .sum()
     }
+}
+
+/// Decoded heights are rounded up to this step, so dragging the emote-size
+/// slider does not re-decode every animation on every pixel of movement.
+const DECODE_STEP_PX: usize = 16;
+
+/// Height in texels that `hint` asks for, never larger than the source.
+///
+/// `SizeHint` is already in physical pixels (egui multiplies by
+/// `pixels_per_point` before calling a texture loader), so display scaling
+/// must not be applied here twice.
+fn wanted_height(hint: SizeHint, source: [usize; 2]) -> usize {
+    let [source_width, source_height] = source;
+    let wanted = match hint {
+        SizeHint::Scale(scale) => (source_height as f32 * scale.0).round() as usize,
+        SizeHint::Height(height) => height as usize,
+        SizeHint::Width(width) => {
+            (width as usize * source_height) / source_width.max(1)
+        }
+        SizeHint::Size {
+            width,
+            height,
+            maintain_aspect_ratio,
+        } if maintain_aspect_ratio => {
+            let by_width = (width as usize * source_height) / source_width.max(1);
+            (height as usize).min(by_width)
+        }
+        SizeHint::Size { height, .. } => height as usize,
+    };
+    // Never upscale: the source size is as large as the art gets. `max(1)`
+    // keeps a junk hint from asking for a zero-height texture.
+    let wanted = wanted.min(source_height).max(1);
+    wanted.next_multiple_of(DECODE_STEP_PX).min(source_height)
+}
+
+/// Texel size to decode to, or `None` when the source size is already right.
+fn target_size(hint: SizeHint, source: [usize; 2]) -> Option<(usize, usize)> {
+    let [source_width, source_height] = source;
+    if source_width == 0 || source_height == 0 {
+        return None;
+    }
+    let height = wanted_height(hint, source);
+    if height >= source_height {
+        return None;
+    }
+    let width = ((source_width * height) as f32 / source_height as f32).round() as usize;
+    Some((width.max(1), height))
+}
+
+/// Box filter down to `width`×`height`.
+///
+/// `Color32` is premultiplied, so averaging the channels is exactly what
+/// compositing a smaller version of the image would produce.
+fn downscale(image: &ColorImage, width: usize, height: usize) -> ColorImage {
+    let [source_width, source_height] = image.size;
+    let mut pixels = Vec::with_capacity(width * height);
+    for row in 0..height {
+        let (top, bottom) = span(row, source_height, height);
+        for column in 0..width {
+            let (left, right) = span(column, source_width, width);
+            let mut sum = [0u32; 4];
+            for y in top..bottom {
+                for x in left..right {
+                    let [r, g, b, a] = image.pixels[y * source_width + x].to_array();
+                    sum[0] += u32::from(r);
+                    sum[1] += u32::from(g);
+                    sum[2] += u32::from(b);
+                    sum[3] += u32::from(a);
+                }
+            }
+            let count = ((right - left) * (bottom - top)) as u32;
+            pixels.push(egui::Color32::from_rgba_premultiplied(
+                (sum[0] / count) as u8,
+                (sum[1] / count) as u8,
+                (sum[2] / count) as u8,
+                (sum[3] / count) as u8,
+            ));
+        }
+    }
+    ColorImage::new([width, height], pixels)
+}
+
+/// Source texels covered by texel `index` of `target`, at least one of them.
+fn span(index: usize, source: usize, target: usize) -> (usize, usize) {
+    let start = (index * source / target).min(source.saturating_sub(1));
+    let end = ((index + 1) * source / target).max(start + 1).min(source);
+    (start, end)
 }
 
 /// One texture and all decoded frames of a single emote.
@@ -274,13 +389,27 @@ impl TextureLoader for WebpAnimationLoader {
         ctx: &egui::Context,
         frame_uri: &str,
         options: TextureOptions,
-        _hint: SizeHint,
+        hint: SizeHint,
     ) -> TextureLoadResult {
         let Ok((uri, _index)) = egui::decode_animated_image_uri(frame_uri) else {
             return Err(LoadError::NotSupported);
         };
 
-        if self.cache.lock().contains_key(uri) {
+        // Frames are decoded at the size they are painted at, so a cached emote
+        // stays good enough only while the window does not grow it. The check
+        // goes through the source size: comparing against the decoded one would
+        // clamp every later request and the emote would never get its pixels back.
+        let decode_needed = {
+            let cache = self.cache.lock();
+            match cache.get(uri) {
+                Some(Ok(animated)) => {
+                    wanted_height(hint, animated.webp.source()) > animated.webp.height()
+                }
+                Some(Err(err)) => return Err(LoadError::Loading(err.clone())),
+                None => true,
+            }
+        };
+        if !decode_needed {
             return self.cached(ctx, uri, options);
         }
 
@@ -289,7 +418,7 @@ impl TextureLoader for WebpAnimationLoader {
                 if !is_webp(&bytes) {
                     return Err(LoadError::NotSupported);
                 }
-                self.insert(ctx, uri, options, AnimatedWebp::decode(&bytes))
+                self.insert(ctx, uri, options, AnimatedWebp::decode(&bytes, hint))
             }
             Ok(BytesPoll::Pending { size }) => Ok(TexturePoll::Pending { size }),
             Err(err) => Err(err),
@@ -492,5 +621,168 @@ mod tests {
         assert_eq!(cache.evict(120.0, &uris(&[]), 0), vec!["a"]);
         cache.touch(120.0, &uris(&["a"]));
         assert!(cache.evict(150.0, &uris(&["a"]), 0).is_empty());
+    }
+
+    /// A lossless WebP of a checkerboard; big enough to be downscaled.
+    fn encode_webp(size: [u32; 2]) -> Vec<u8> {
+        let mut pixels = Vec::with_capacity((size[0] * size[1] * 4) as usize);
+        for y in 0..size[1] {
+            for x in 0..size[0] {
+                let value = if (x + y) % 2 == 0 { 0u8 } else { 255 };
+                pixels.extend_from_slice(&[value, value, value, 255]);
+            }
+        }
+        let mut bytes = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut bytes)
+            .encode(&pixels, size[0], size[1], image::ExtendedColorType::Rgba8)
+            .expect("webp encoder");
+        bytes
+    }
+
+    #[test]
+    fn decodes_frames_at_the_painted_size() {
+        let bytes = encode_webp([64, 64]);
+        let hint = SizeHint::Size {
+            width: 32,
+            height: 32,
+            maintain_aspect_ratio: true,
+        };
+        let animated = AnimatedWebp::decode(&bytes, hint).expect("decode");
+        assert_eq!(animated.source(), [64, 64], "source size is remembered");
+        assert_eq!(animated.frames[0].size, [32, 32], "frames shrink to the hint");
+        assert_eq!(animated.size(), egui::vec2(32.0, 32.0));
+    }
+
+    #[test]
+    fn keeps_the_source_size_when_it_already_fits() {
+        let bytes = encode_webp([64, 64]);
+        let hint = SizeHint::Size {
+            width: 64,
+            height: 64,
+            maintain_aspect_ratio: true,
+        };
+        let animated = AnimatedWebp::decode(&bytes, hint).expect("decode");
+        assert_eq!(animated.frames[0].size, [64, 64], "emotes are never upscaled");
+    }
+
+    #[test]
+    fn size_hint_maps_to_a_pixel_height() {
+        let square = [112, 112];
+        assert_eq!(wanted_height(SizeHint::Height(40), square), 48);
+        assert_eq!(wanted_height(SizeHint::Width(56), square), 64);
+        assert_eq!(
+            wanted_height(SizeHint::Scale(egui::emath::OrderedFloat(0.5)), square),
+            64
+        );
+        assert_eq!(
+            wanted_height(
+                SizeHint::Size {
+                    width: 50,
+                    height: 50,
+                    maintain_aspect_ratio: true,
+                },
+                square
+            ),
+            64
+        );
+        // A hint larger than the source is clamped: no upscaling.
+        assert_eq!(wanted_height(SizeHint::Height(1000), square), 112);
+        // Junk hints must not ask for a zero-height texture.
+        assert_eq!(wanted_height(SizeHint::Height(0), square), DECODE_STEP_PX);
+        // Neighbouring heights share a decode step: no flicker from re-decoding
+        // on every pixel of a slider drag.
+        assert_eq!(
+            wanted_height(SizeHint::Height(20), square),
+            wanted_height(SizeHint::Height(30), square)
+        );
+    }
+
+    #[test]
+    fn target_size_keeps_aspect_ratio() {
+        assert_eq!(target_size(SizeHint::Height(20), [112, 56]), Some((64, 32)));
+        assert_eq!(target_size(SizeHint::Height(56), [112, 56]), None);
+    }
+
+    fn loader_with_animation(size: [u32; 2]) -> (egui::Context, std::sync::Arc<WebpAnimationLoader>) {
+        let ctx = egui::Context::default();
+        ctx.include_bytes("test://emote.webp", encode_webp(size));
+        let loader = std::sync::Arc::new(WebpAnimationLoader::default());
+        ctx.add_texture_loader(loader.clone());
+        (ctx, loader)
+    }
+
+    fn painted_texture(
+        ctx: &egui::Context,
+        loader: &WebpAnimationLoader,
+        hint: SizeHint,
+    ) -> SizedTexture {
+        match loader.load(ctx, "test://emote.webp#0", TextureOptions::LINEAR, hint) {
+            Ok(TexturePoll::Ready { texture }) => texture,
+            _ => panic!("emote texture is not ready"),
+        }
+    }
+
+    #[test]
+    fn loader_decodes_to_the_size_it_is_painted_at() {
+        let (ctx, loader) = loader_with_animation([64, 64]);
+        let texture = painted_texture(
+            &ctx,
+            &loader,
+            SizeHint::Size {
+                width: 25,
+                height: 25,
+                maintain_aspect_ratio: true,
+            },
+        );
+        assert_eq!(texture.size, egui::vec2(32.0, 32.0), "decoded at the painted size");
+        assert!(loader.cached_bytes() > 0);
+    }
+
+    #[test]
+    fn loader_decodes_the_source_when_the_emote_grows() {
+        let (ctx, loader) = loader_with_animation([64, 64]);
+        let small = SizeHint::Size {
+            width: 25,
+            height: 25,
+            maintain_aspect_ratio: true,
+        };
+        assert_eq!(painted_texture(&ctx, &loader, small).size, egui::vec2(32.0, 32.0));
+
+        // A bigger window asks again: the cached 32px frames are too small and
+        // the animation has to be decoded again, this time at the source size.
+        let big = SizeHint::Size {
+            width: 64,
+            height: 64,
+            maintain_aspect_ratio: true,
+        };
+        assert_eq!(painted_texture(&ctx, &loader, big).size, egui::vec2(64.0, 64.0));
+
+        loader.forget("test://emote.webp#0");
+        assert_eq!(loader.cached_bytes(), 0, "forget drops the decoded frames");
+    }
+
+    #[test]
+    fn downscale_averages_source_texels() {
+        let image = ColorImage::new(
+            [2, 2],
+            vec![
+                egui::Color32::BLACK,
+                egui::Color32::WHITE,
+                egui::Color32::WHITE,
+                egui::Color32::BLACK,
+            ],
+        );
+        let small = downscale(&image, 1, 1);
+        assert_eq!(small.size, [1, 1]);
+        assert_eq!(small.pixels[0], egui::Color32::from_rgb(127, 127, 127));
+    }
+
+    #[test]
+    fn downscale_keeps_every_target_texel_and_its_colour() {
+        let color = egui::Color32::from_rgb(10, 20, 30);
+        let image = ColorImage::filled([7, 5], color);
+        let small = downscale(&image, 3, 2);
+        assert_eq!(small.size, [3, 2]);
+        assert!(small.pixels.iter().all(|pixel| *pixel == color));
     }
 }
