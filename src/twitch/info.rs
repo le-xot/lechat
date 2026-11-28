@@ -196,6 +196,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "живой запрос к GraphQL Twitch"]
     async fn fetches_a_real_channel() {
+        crate::util::install_crypto_provider();
         let http = reqwest::Client::new();
         let info = fetch(&http, "bobross").await.expect("ответ GraphQL");
         assert!(info.live, "канал 24/7 должен быть в эфире");

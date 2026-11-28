@@ -463,6 +463,7 @@ mod tests {
 
     #[test]
     fn builds_websocket_url_from_base() {
+        crate::util::install_crypto_provider();
         let client = StreamxClient::new("https://streamx.satont.dev");
         assert_eq!(client.ws_url().unwrap(), "wss://streamx.satont.dev/api/query");
         let local = StreamxClient::new("http://localhost:3000/");

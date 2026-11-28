@@ -725,7 +725,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "живой запрос к recent-messages"]
     async fn live_recent_messages() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::util::install_crypto_provider();
         let http = reqwest::Client::new();
         let url = recent_messages_url("etonelexot", None, 100);
         let payload = fetch_recent_payload(&http, &url).await.unwrap();
@@ -736,7 +736,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "живое подключение к Twitch IRC"]
     async fn live_session_reports_ready_only_after_history() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::util::install_crypto_provider();
         let ctx = egui::Context::default();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let catalog = Arc::new(RwLock::new(EmoteCatalog::new()));
@@ -795,7 +795,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "живое подключение к Twitch IRC"]
     async fn live_handshake_yields_room_id() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::util::install_crypto_provider();
         let (mut ws, _) = tokio_tungstenite::connect_async(IRC_URL).await.unwrap();
         for line in handshake_lines("etonelexot", "justinfan424242") {
             ws.send(WsMessage::Text(line.into())).await.unwrap();

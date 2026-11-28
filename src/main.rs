@@ -52,7 +52,7 @@ fn run(
 }
 
 fn main() -> eframe::Result {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    util::install_crypto_provider();
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .init();

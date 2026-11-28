@@ -11,6 +11,16 @@ pub fn parse_hex_color(value: &str) -> Option<[u8; 3]> {
     ])
 }
 
+/// Installs the crypto provider every rustls client in the process uses.
+///
+/// `reqwest` is built with `rustls-no-provider`, so it refuses to build a
+/// client until a process-wide provider is installed. One provider serves
+/// reqwest, tungstenite and ureq alike; `ring` is already a direct dependency,
+/// and a second provider would only add code to the binary.
+pub fn install_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// Returns free heap pages to the OS.
 ///
 /// Decoding emotes allocates and frees many small buffers; glibc keeps the
