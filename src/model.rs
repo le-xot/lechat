@@ -27,6 +27,55 @@ impl Platform {
     }
 }
 
+/// Title and category of the stream, as the platform reports them.
+///
+/// Only Twitch is asked: its chat socket carries no stream metadata, so a
+/// detached job in the Twitch provider fetches this separately. Off the air the
+/// fields hold the last broadcast, so the streamer still sees the title they
+/// will most likely reuse instead of an empty stub.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamInfo {
+    pub live: bool,
+    pub title: String,
+    pub category: String,
+}
+
+impl StreamInfo {
+    /// Nothing is known: a channel that never streamed, or a fetch that has not
+    /// answered yet.
+    pub fn is_blank(&self) -> bool {
+        self.title.trim().is_empty() && self.category.trim().is_empty()
+    }
+
+    /// Title with collapsed whitespace: Twitch titles may contain line breaks.
+    pub fn title_text(&self) -> String {
+        collapse_whitespace(&self.title)
+    }
+
+    /// Category with collapsed whitespace.
+    pub fn category_text(&self) -> String {
+        collapse_whitespace(&self.category)
+    }
+
+    /// One line for tooltips: `title | category`, keeping whichever side
+    /// exists.
+    pub fn headline(&self) -> String {
+        let title = self.title_text();
+        let category = self.category_text();
+        match (title.is_empty(), category.is_empty()) {
+            (false, false) => format!("{title} | {category}"),
+            (false, true) => title,
+            (true, false) => category,
+            (true, true) if self.live => "в эфире".to_string(),
+            (true, true) => "офлайн".to_string(),
+        }
+    }
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Author {
     pub name: String,
@@ -105,5 +154,58 @@ impl Entry {
             Self::Msg(m) => Some(m),
             Self::Note { .. } => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn live(title: &str, category: &str) -> StreamInfo {
+        StreamInfo {
+            live: true,
+            title: title.to_string(),
+            category: category.to_string(),
+        }
+    }
+
+    #[test]
+    fn headline_is_title_and_category_separated_by_a_bar() {
+        assert_eq!(
+            live("Clair Obscur. День 2", "Clair Obscur: Expedition 33").headline(),
+            "Clair Obscur. День 2 | Clair Obscur: Expedition 33"
+        );
+    }
+
+    #[test]
+    fn headline_collapses_line_breaks_in_titles() {
+        assert_eq!(
+            live("куда  \nнадо\tидти", "Art").headline(),
+            "куда надо идти | Art"
+        );
+    }
+
+    #[test]
+    fn headline_survives_a_missing_title_or_category() {
+        assert_eq!(live("", "Art").headline(), "Art");
+        assert_eq!(live("Стрим", "").headline(), "Стрим");
+        assert_eq!(live("", "").headline(), "в эфире");
+    }
+
+    #[test]
+    fn offline_channel_shows_its_last_broadcast() {
+        let last = StreamInfo {
+            live: false,
+            title: "киберпук".into(),
+            category: "Cyberpunk 2077".into(),
+        };
+        assert_eq!(last.headline(), "киберпук | Cyberpunk 2077");
+        assert!(!last.is_blank());
+    }
+
+    #[test]
+    fn a_channel_that_never_streamed_has_no_title_to_show() {
+        assert_eq!(StreamInfo::default().headline(), "офлайн");
+        assert!(StreamInfo::default().is_blank());
     }
 }
