@@ -6,7 +6,7 @@ use tokio::task::JoinHandle;
 use crate::config::{Appearance, Config, PanelCfg, PanelKind};
 use crate::emotes::EmoteCatalog;
 use crate::images::{ImageCache, WebpAnimationLoader};
-use crate::model::{Entry, Platform};
+use crate::model::{Entry, Platform, StreamInfo};
 use crate::providers::{ConnectionStatus, ProviderEvent, streamx, twitch};
 use crate::ui::timeline::Timeline;
 use crate::ui::{self, row, NEAR_BOTTOM_PX};
@@ -20,6 +20,8 @@ pub struct SourceState {
     pub status: ConnectionStatus,
     pub error: Option<String>,
     pub catalog: Arc<RwLock<EmoteCatalog>>,
+    /// Twitch only: title and category of the stream behind the channel.
+    pub info: Option<StreamInfo>,
 }
 
 pub struct App {
@@ -82,6 +84,7 @@ impl App {
                 status: ConnectionStatus::Connecting,
                 error: None,
                 catalog: Arc::new(RwLock::new(EmoteCatalog::new())),
+                info: None,
             })
             .collect::<Vec<_>>();
         let pending_reconnects = vec![false; sources.len()];
@@ -247,6 +250,11 @@ impl App {
             ProviderEvent::History(messages) => {
                 for message in messages {
                     self.timeline.insert_sorted(Entry::Msg(message));
+                }
+            }
+            ProviderEvent::StreamInfo(index, info) => {
+                if let Some(source) = self.sources.get_mut(index) {
+                    source.info = Some(info);
                 }
             }
         }
@@ -511,8 +519,6 @@ fn status_bar(
         if ui.button("⚙").on_hover_text("настройки").clicked() {
             gear_clicked = true;
         }
-        ui.label(egui::RichText::new("lechat").strong());
-        ui.separator();
         for source in sources {
             let platform = Platform::from(source.cfg.kind.clone());
             ui::source_badge(
@@ -541,15 +547,20 @@ fn status_bar(
             response.on_hover_text(hint);
             ui.separator();
         }
+        // Title and category of the Twitch stream: the chat socket carries no
+        // metadata, so the provider fetches it separately.
+        if let Some(source) = sources
+            .iter()
+            .find(|source| source.cfg.kind == PanelKind::Twitch)
+        {
+            stream_heading(ui, source, update_state);
+        }
         if let Some(error) = config_error {
             ui.colored_label(egui::Color32::from_rgb(0xE0, 0x5C, 0x5C), error);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .button("↻")
-                .on_hover_text("переподключить всё (F5)")
-                .clicked()
-            {
+            let refresh = ui.button("↻").on_hover_text("переподключить всё (F5)");
+            if refresh.clicked() {
                 refresh_clicked = true;
             }
             match update_state {
@@ -584,6 +595,100 @@ fn status_bar(
     });
     ui.add_space(4.0);
     (gear_clicked, refresh_clicked, restart_clicked)
+}
+
+/// Space the right end of the header needs: the refresh button plus, when it
+/// is shown, the update notice next to it.
+fn right_controls_width(update_state: &UpdateState) -> f32 {
+    match update_state {
+        UpdateState::Ready(_) | UpdateState::Available(_) => 340.0,
+        UpdateState::Error(_) => 140.0,
+        UpdateState::Checking | UpdateState::UpToDate | UpdateState::Disabled => 44.0,
+    }
+}
+
+/// Width a vertical separator takes in a horizontal row
+/// ([`egui::Separator`] uses `SeparatorStyle::spacing`).
+const SEPARATOR_WIDTH: f32 = 6.0;
+
+/// Title and category of the stream, right after the source indicators.
+///
+/// The halves are truncated rather than wrapped: they must never push the
+/// refresh button off the header, and the full text stays in the tooltip. They
+/// are separated by the same hairline the source badges use — a text `|` is
+/// drawn by the font and looks different in every family.
+fn stream_heading(ui: &mut egui::Ui, source: &SourceState, update_state: &UpdateState) {
+    let Some(info) = &source.info else {
+        return;
+    };
+    let remaining = ui.max_rect().right() - ui.cursor().min.x;
+    let width = remaining - right_controls_width(update_state) - ui.spacing().item_spacing.x;
+    if width < 120.0 {
+        return;
+    }
+    let color = if info.live {
+        ui.visuals().text_color()
+    } else {
+        egui::Color32::from_gray(130)
+    };
+    let title = info.title_text();
+    let category = info.category_text();
+    let hint = if info.live {
+        format!("Twitch #{} · в эфире\n{}", source.cfg.channel, info.headline())
+    } else if info.is_blank() {
+        format!("Twitch #{} · не в эфире", source.cfg.channel)
+    } else {
+        format!(
+            "Twitch #{} · не в эфире, показана последняя трансляция\n{}",
+            source.cfg.channel,
+            info.headline()
+        )
+    };
+
+    if title.is_empty() || category.is_empty() {
+        let only = if title.is_empty() { category } else { title };
+        let only = if only.is_empty() { info.headline() } else { only };
+        let _ = ui.scope(|ui| {
+            ui.set_max_width(width);
+            ui.add(heading_label(only, color))
+                .on_hover_text(hint);
+        });
+        return;
+    }
+
+    // Both halves exist. The category keeps its natural width unless it would
+    // eat more than half of the heading; the title takes what is left.
+    let spacing = ui.spacing().item_spacing.x;
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let natural = ui
+        .painter()
+        .layout_no_wrap(category.clone(), font, color)
+        .size()
+        .x;
+    let gaps = spacing * 2.0 + SEPARATOR_WIDTH;
+    let category_width = natural.min(((width - gaps) * 0.5).max(0.0));
+    let title_width = (width - gaps - category_width).max(0.0);
+
+    let _ = ui.scope(|ui| {
+        ui.set_max_width(width);
+        ui.scope(|ui| {
+            ui.set_max_width(title_width);
+            ui.add(heading_label(title, color)).on_hover_text(&hint);
+        });
+        ui.separator();
+        ui.scope(|ui| {
+            ui.set_max_width(category_width);
+            ui.add(heading_label(category, color)).on_hover_text(&hint);
+        });
+    });
+}
+
+/// One half of the heading: truncated, with the label's own elided tooltip off
+/// so the caller's hint is the one that shows.
+fn heading_label(text: String, color: egui::Color32) -> egui::Label {
+    egui::Label::new(egui::RichText::new(text).color(color))
+        .truncate()
+        .show_tooltip_when_elided(false)
 }
 
 fn restart_now() {
@@ -926,5 +1031,202 @@ mod tests {
         app.apply_event(ProviderEvent::History(vec![msg("h1"), msg("h2")]));
         assert_eq!(app.timeline.len(), 2);
         assert_eq!(app.timeline.unread, 0);
+    }
+
+    fn stream_info(title: &str, category: &str) -> StreamInfo {
+        StreamInfo {
+            live: true,
+            title: title.to_string(),
+            category: category.to_string(),
+        }
+    }
+
+    fn app_with_info(info: StreamInfo) -> App {
+        let ctx = egui::Context::default();
+        crate::settings::apply(&ctx, &crate::config::Appearance::default());
+        let mut app = App::build(Config::default_config(), ctx);
+        app.sources[0].info = Some(info);
+        app
+    }
+
+    /// What the header painted: texts with their rectangles and the x of every
+    /// vertical hairline.
+    #[derive(Default)]
+    struct HeaderLayout {
+        texts: Vec<(String, egui::Rect)>,
+        separators: Vec<f32>,
+    }
+
+    impl HeaderLayout {
+        fn find(&self, text: &str) -> Option<egui::Rect> {
+            self.texts
+                .iter()
+                .find_map(|(painted, rect)| (painted == text).then_some(*rect))
+        }
+
+        fn find_prefix(&self, prefix: &str) -> Option<egui::Rect> {
+            self.texts
+                .iter()
+                .find_map(|(painted, rect)| painted.starts_with(prefix).then_some(*rect))
+        }
+
+        fn rect(&self, text: &str) -> egui::Rect {
+            self.find(text)
+                .unwrap_or_else(|| panic!("нет «{text}» в шапке: {:?}", self.texts))
+        }
+    }
+
+    fn status_bar_layout(sources: &[SourceState], update_state: &UpdateState) -> HeaderLayout {
+        let ctx = egui::Context::default();
+        crate::settings::apply(&ctx, &crate::config::Appearance::default());
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 300.0),
+            )),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            status_bar(ui, sources, None, update_state);
+        });
+        output.textures_delta.clear();
+
+        let mut layout = HeaderLayout::default();
+        for clipped in &output.shapes {
+            match &clipped.shape {
+                egui::Shape::Text(text) => {
+                    let size = text.galley.size();
+                    let rect = match text.galley.job.halign {
+                        egui::Align::LEFT => egui::Rect::from_min_size(text.pos, size),
+                        egui::Align::Center => {
+                            egui::Rect::from_center_size(text.pos + egui::vec2(0.0, size.y / 2.0), size)
+                        }
+                        // Right-aligned galleys are painted leftwards from `pos`.
+                        egui::Align::RIGHT => egui::Rect::from_min_max(
+                            text.pos - egui::vec2(size.x, 0.0),
+                            text.pos + egui::vec2(0.0, size.y),
+                        ),
+                    };
+                    layout.texts.push((text.galley.text().to_string(), rect));
+                }
+                egui::Shape::LineSegment { points, .. }
+                    if (points[0].x - points[1].x).abs() < 0.5 =>
+                {
+                    layout.separators.push(points[0].x);
+                }
+                _ => {}
+            }
+        }
+        layout
+    }
+
+    #[test]
+    fn status_bar_shows_the_twitch_title_and_category() {
+        let app = app_with_info(stream_info("Clair Obscur. День 2", "Expedition 33"));
+        let header = status_bar_layout(&app.sources, &UpdateState::Disabled);
+        let title = header.rect("Clair Obscur. День 2");
+        let category = header.rect("Expedition 33");
+        assert!(
+            header
+                .separators
+                .iter()
+                .any(|x| title.max.x < *x && *x < category.min.x),
+            "между названием и категорией нет разделителя: {:?}",
+            header.separators
+        );
+    }
+
+    fn offline_info(title: &str, category: &str) -> StreamInfo {
+        StreamInfo {
+            live: false,
+            title: title.to_string(),
+            category: category.to_string(),
+        }
+    }
+
+    #[test]
+    fn status_bar_shows_the_last_broadcast_while_offline() {
+        let app = app_with_info(offline_info("киберпук", "Cyberpunk 2077"));
+        let header = status_bar_layout(&app.sources, &UpdateState::Disabled);
+        assert!(header.find("киберпук").is_some(), "{:?}", header.texts);
+        assert!(header.find("Cyberpunk 2077").is_some(), "{:?}", header.texts);
+        assert!(
+            !header.texts.iter().any(|(text, _)| text == "офлайн"),
+            "вне эфира всё ещё пишется «офлайн»: {:?}",
+            header.texts
+        );
+    }
+
+    #[test]
+    fn status_bar_marks_a_channel_that_never_streamed() {
+        let app = app_with_info(StreamInfo::default());
+        let header = status_bar_layout(&app.sources, &UpdateState::Disabled);
+        assert!(header.find("офлайн").is_some(), "{:?}", header.texts);
+    }
+
+    fn long_title() -> StreamInfo {
+        stream_info(&"оченьдлинное название ".repeat(80), "Art")
+    }
+
+    #[test]
+    fn long_title_does_not_push_the_refresh_button_away() {
+        let app = app_with_info(long_title());
+        let header = status_bar_layout(&app.sources, &UpdateState::Disabled);
+        let title = header
+            .find_prefix("оченьдлинное")
+            .unwrap_or_else(|| panic!("название не нарисовано: {:?}", header.texts));
+        let category = header.rect("Art");
+        let refresh = header.rect("↻");
+        assert!(
+            title.max.x <= category.min.x,
+            "название налезло на категорию: {title:?} {category:?}"
+        );
+        assert!(
+            category.max.x <= refresh.min.x,
+            "категория налезла на кнопку переподключения: {category:?} {refresh:?}"
+        );
+    }
+
+    #[test]
+    fn update_notice_does_not_cover_the_title() {
+        let app = app_with_info(long_title());
+        let state = UpdateState::Available("1.0.10".into());
+        let header = status_bar_layout(&app.sources, &state);
+        let title = header
+            .find_prefix("оченьдлинное")
+            .unwrap_or_else(|| panic!("название не нарисовано: {:?}", header.texts));
+        let category = header.rect("Art");
+        let notice = header
+            .texts
+            .iter()
+            .find_map(|(text, rect)| {
+                text.contains("обнови через пакетный менеджер")
+                    .then_some(*rect)
+            })
+            .unwrap_or_else(|| panic!("уведомление об обновлении не нарисовано: {:?}", header.texts));
+        let refresh = header.rect("↻");
+        assert!(
+            title.max.x <= notice.min.x,
+            "заголовок налез на уведомление: {title:?} {notice:?}"
+        );
+        assert!(
+            category.max.x <= notice.min.x,
+            "категория налезла на уведомление: {category:?} {notice:?}"
+        );
+        assert!(
+            notice.max.x <= refresh.min.x,
+            "уведомление налезло на кнопку: {notice:?} {refresh:?}"
+        );
+    }
+
+    #[test]
+    fn stream_info_event_fills_the_source() {
+        let mut app = test_app();
+        app.apply_event(ProviderEvent::StreamInfo(0, stream_info("t", "c")));
+        assert_eq!(
+            app.sources[0].info.as_ref().map(|info| info.headline()),
+            Some("t | c".to_string())
+        );
     }
 }

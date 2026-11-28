@@ -1,4 +1,4 @@
-use crate::model::Message;
+use crate::model::{Message, StreamInfo};
 
 pub mod streamx;
 pub mod twitch;
@@ -40,6 +40,8 @@ pub enum ProviderEvent {
     Status(usize, ConnectionStatus),
     Message(Message),
     History(Vec<Message>),
+    /// Title and category of the stream behind a source (Twitch only).
+    StreamInfo(usize, StreamInfo),
     Note(String),
     Error(usize, String),
 }

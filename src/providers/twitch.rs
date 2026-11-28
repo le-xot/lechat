@@ -7,8 +7,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::emotes::{EmoteCatalog, seventv, split_parts};
-use crate::model::{Author, Message, NativeEmote, Platform};
+use crate::model::{Author, Message, NativeEmote, Platform, StreamInfo};
 use crate::providers::{AbortOnDrop, ConnectionStatus, ProviderEvent};
+use crate::twitch::info;
 use crate::twitch::irc::{IrcLine, is_ping, parse_emotes_tag, parse_line, parse_room_id};
 use crate::util::parse_hex_color;
 
@@ -28,6 +29,9 @@ const ROOM_ID_GRACE: Duration = Duration::from_secs(3);
 /// Cap for live lines held back while 7TV loads. Beyond this chat keeps flowing
 /// without emotes rather than growing without bound.
 const DEFERRED_LIMIT: usize = 2000;
+/// Title and category change rarely; one request a minute per channel keeps the
+/// header current without polling Twitch harder than a browser tab would.
+const INFO_REFRESH: Duration = Duration::from_secs(60);
 
 pub fn handshake_lines(channel: &str, nick: &str) -> Vec<String> {
     vec![
@@ -272,6 +276,36 @@ fn emit_message(
     }
 }
 
+/// Keeps the header's title and category current for one channel.
+///
+/// Runs next to the chat session rather than inside it: a reconnect must not
+/// empty the header, and the feed's status must not depend on a metadata
+/// request that Twitch may answer slowly.
+async fn stream_info_loop(
+    index: usize,
+    channel: String,
+    tx: UnboundedSender<ProviderEvent>,
+    ctx: egui::Context,
+    http: reqwest::Client,
+) {
+    let mut last: Option<StreamInfo> = None;
+    loop {
+        match info::fetch(&http, &channel).await {
+            Ok(info) => {
+                if last.as_ref() != Some(&info) {
+                    last = Some(info.clone());
+                    if tx.send(ProviderEvent::StreamInfo(index, info)).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            Err(err) => tracing::debug!("twitch title: {err:#}"),
+        }
+        tokio::time::sleep(INFO_REFRESH).await;
+    }
+}
+
 pub async fn run(
     index: usize,
     channel: String,
@@ -287,6 +321,16 @@ pub async fn run(
         .connect_timeout(Duration::from_secs(5))
         .build()
         .unwrap_or_default();
+    // The chat socket knows nothing about the stream itself, so the header's
+    // title comes from GraphQL. The job lives as long as this provider: a new
+    // `run` (F5, reconnect-all) starts a fresh one and the old one is aborted.
+    let _info_job = AbortOnDrop(tokio::spawn(stream_info_loop(
+        index,
+        channel.clone(),
+        tx.clone(),
+        ctx.clone(),
+        http.clone(),
+    )));
     loop {
         if tx.is_closed() {
             return;
